@@ -75,10 +75,10 @@ impl Config {
                 _ => return None,
             }
         }
+        let key_text = Shortcut::new(key).to_text()?;
         if names.is_empty() {
             return None;
         }
-        let key_text = Shortcut::new(key).to_text()?;
         names.push(key_text.as_str());
         Some(Self {
             modifiers: modifiers.0,

@@ -25,6 +25,19 @@ impl Icons {
         self.ready.iter().find(|(key, _)| key == path)?.1.as_ref()
     }
 
+    /// A failed worker must not permanently prevent the library from requesting icons again when
+    /// it is opened. Discovery refresh already replaces the cache; this covers reopening a loaded
+    /// catalog after a transient icon-thread failure without requiring a manual refresh.
+    pub fn recover_if_disabled(&mut self) {
+        if self.disabled {
+            *self = Self::default();
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn insert(&mut self, path: PathBuf, image: Option<Bitmap>) {
         if let Some(index) = self.ready.iter().position(|(key, _)| *key == path) {
             self.ready.remove(index);

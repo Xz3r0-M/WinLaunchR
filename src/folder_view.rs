@@ -1,5 +1,6 @@
 //! Single-level folder navigation. All mutations pass through the main save worker.
 use super::{Change, Entry, Grid, TILE_GAP, app_tile, icons::Icons, reorder, tile_caption};
+use crate::panel_layout::Panel;
 use cpui::Ui;
 use std::path::PathBuf;
 
@@ -52,6 +53,7 @@ pub struct View {
     focus_title: bool,
     outside_press: bool,
     pub index: usize,
+    location: Panel,
     title: String,
     page: usize,
     capacity: usize,
@@ -66,9 +68,10 @@ pub struct Outcome {
     pub edit: Option<Change>,
 }
 impl View {
-    pub fn new(index: usize, entry: &Entry) -> Self {
+    pub fn new(location: Panel, index: usize, entry: &Entry) -> Self {
         Self {
             index,
+            location,
             title: entry.label.clone(),
             renaming: false,
             focus_title: false,
@@ -80,6 +83,38 @@ impl View {
             tracking: Default::default(),
         }
     }
+    pub fn location(&self) -> Panel {
+        self.location
+    }
+
+    fn rename_change(&self, name: String) -> Change {
+        match self.location {
+            Panel::Main => Change::Rename(self.index, name),
+            Panel::Drawer(edge) => Change::RenameDrawer(edge, self.index, name),
+        }
+    }
+
+    fn extract_change(&self, child: usize) -> Change {
+        match self.location {
+            Panel::Main => Change::Extract(self.index, child),
+            Panel::Drawer(edge) => Change::ExtractDrawer(edge, self.index, child),
+        }
+    }
+
+    fn sort_change(&self, drag: reorder::Drag, gap: usize) -> Change {
+        match self.location {
+            Panel::Main => Change::SortInside(self.index, drag, gap),
+            Panel::Drawer(edge) => Change::SortDrawerInside(edge, self.index, drag, gap),
+        }
+    }
+
+    fn dissolve_change(&self) -> Change {
+        match self.location {
+            Panel::Main => Change::Dissolve(self.index),
+            Panel::Drawer(edge) => Change::DissolveDrawer(edge, self.index),
+        }
+    }
+
     pub fn saved_name(&mut self, name: &str) {
         self.renaming = false;
         self.focus_title = false;
@@ -187,7 +222,7 @@ impl View {
                                 if self.title.trim() == folder.label {
                                     self.saved_name(&folder.label);
                                 } else {
-                                    out.edit = Some(Change::Rename(self.index, self.title.clone()));
+                                    out.edit = Some(self.rename_change(self.title.clone()));
                                 }
                             }
                         } else {
@@ -299,7 +334,7 @@ impl View {
                             .disabled(locked || active || self.renaming)
                             .clicked()
                         {
-                            out.edit = Some(Change::Dissolve(self.index));
+                            out.edit = Some(self.dissolve_change());
                         }
                         ui.spacer();
                         if members.len() > grid.capacity {
@@ -355,7 +390,7 @@ impl View {
                     members.get(drag.index).map(|e| e.path.as_path()),
                 )
             {
-                out.edit = Some(Change::Extract(self.index, drag.index));
+                out.edit = Some(self.extract_change(drag.index));
             }
         }
         if let Some((drag, gap)) = insertion
@@ -365,7 +400,7 @@ impl View {
             )
             && reorder::destination(drag.index, gap, members.len()).is_some()
         {
-            out.edit = Some(Change::SortInside(self.index, drag, gap));
+            out.edit = Some(self.sort_change(drag, gap));
         }
         if !active || hint.is_none() {
             self.hover = Default::default();

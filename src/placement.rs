@@ -40,8 +40,25 @@ impl Layout {
         }
         Ok(())
     }
+    fn free_cell(cells: &[usize], slot: usize) -> (usize, usize) {
+        let mut cell = slot;
+        let mut index = cells.partition_point(|&i| i < slot);
+        while cells.get(index) == Some(&cell) {
+            cell += 1;
+            index += 1;
+        }
+        (cell, index)
+    }
+
+    /// The destination of a single incoming item, before committing the edit.
+    pub fn insertion_cell(&self, slot: usize, count: usize) -> usize {
+        self.0
+            .as_ref()
+            .map_or(slot.min(count), |cells| Self::free_cell(cells, slot).0)
+    }
+
     // Called on the save worker after path validation and de-duplication.
-    fn insert_at(
+    pub fn insert_at(
         &mut self,
         items: &mut Vec<Item>,
         batch: Vec<Item>,
@@ -55,12 +72,7 @@ impl Layout {
             items.splice(at..at, batch);
             return Ok(at);
         };
-        let mut cell = slot;
-        let mut index = cells.partition_point(|&i| i < slot);
-        while cells.get(index) == Some(&cell) {
-            cell += 1;
-            index += 1;
-        }
+        let (mut cell, mut index) = Self::free_cell(cells, slot);
         let first = cell;
         for app in batch {
             while cells.get(index) == Some(&cell) {
@@ -166,6 +178,11 @@ impl Hover {
     }
 }
 
+/// Drawing order when an item enters a compact grid from another panel.
+pub fn incoming_preview(cell: usize, to: usize, count: usize) -> Option<usize> {
+    (cell != to && cell <= count).then(|| cell - usize::from(cell > to))
+}
+
 /// Return the original item to draw at a stationary cell during an insertion.
 /// The empty cell is the final destination, not an extra item in the saved order.
 pub fn preview(cell: usize, from: usize, to: usize) -> Option<usize> {
@@ -224,6 +241,30 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn incoming_preview_matches_the_committed_insertion() -> io::Result<()> {
+        for count in 0..8 {
+            for gap in 0..=count {
+                let mut items = (0..count).map(item).collect();
+                let mut layout = Layout::default();
+                let to = layout.insertion_cell(gap, count);
+                let drawn = (0..=count)
+                    .map(|cell| incoming_preview(cell, to, count).map_or_else(|| item(count), item))
+                    .collect::<Vec<_>>();
+                assert_eq!(layout.insert_at(&mut items, vec![item(count)], gap)?, to);
+                assert_eq!(drawn, items);
+            }
+        }
+        let mut items = vec![item(0), item(1), item(2)];
+        let mut manual = Layout(Some(vec![0, 3, 4]));
+        assert_eq!(manual.insertion_cell(1, items.len()), 1);
+        let to = manual.insertion_cell(3, items.len());
+        assert_eq!(to, 5);
+        assert_eq!(manual.insert_at(&mut items, vec![item(3)], 3)?, to);
+        assert_eq!(manual.0, Some(vec![0, 3, 4, 5]));
+        Ok(())
+    }
+
     #[test]
     fn dropping_imports_respects_the_cell_and_existing_neighbours() -> io::Result<()> {
         let mut items = vec![item(0), item(1)];

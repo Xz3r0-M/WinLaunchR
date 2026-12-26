@@ -8,6 +8,12 @@ use windows::{
 };
 
 pub fn choose() -> io::Result<Option<PathBuf>> {
+    // The synchronous common dialog can cause Windows to re-evaluate the owner frame.
+    // Normalize immediately before entering it so the launcher remains borderless while
+    // the dialog is open, not only on the next CPUI frame.
+    if let Some(hwnd) = crate::workspace::main_window() {
+        crate::workspace::normalize_borderless(hwnd);
+    }
     let filter: Vec<_> = "应用程序 (*.exe)\0*.exe\0\0".encode_utf16().collect();
     let mut buffer = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
@@ -38,5 +44,9 @@ pub fn choose() -> io::Result<Option<PathBuf>> {
         .iter()
         .position(|&n| n == 0)
         .ok_or_else(|| io::Error::other("文件路径太长"))?;
-    Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..end]))))
+    let path = PathBuf::from(OsString::from_wide(&buffer[..end]));
+    if let Some(hwnd) = crate::workspace::main_window() {
+        crate::workspace::normalize_borderless(hwnd);
+    }
+    Ok(Some(path))
 }

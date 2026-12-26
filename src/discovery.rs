@@ -38,37 +38,37 @@ pub struct Shortcut {
     pub created: Option<std::time::SystemTime>,
 }
 
-fn start_menu_roots() -> io::Result<Vec<PathBuf>> {
+pub fn source_paths() -> Vec<(String, PathBuf)> {
     let mut roots = Vec::new();
-    for id in [&FOLDERID_Programs, &FOLDERID_CommonPrograms] {
-        // SAFETY: current user, valid folder ID and no optional token.
+    for (label, id) in [
+        ("当前用户开始菜单", &FOLDERID_Programs),
+        ("所有用户开始菜单", &FOLDERID_CommonPrograms),
+    ] {
         let Ok(raw) = (unsafe { SHGetKnownFolderPath(id, Default::default(), None) }) else {
             continue;
         };
         if raw.0.is_null() {
             continue;
         }
-        // SAFETY: The shell returns a terminated string owned by the caller. Copy
-        // UTF-16 directly and free the allocation before doing any filesystem work.
+        // SAFETY: The shell returns a terminated string owned by the caller.
         let path = unsafe {
             let owned = PathBuf::from(OsString::from_wide(raw.as_wide()));
             CoTaskMemFree(Some(raw.0.cast()));
             owned
         };
-        if path.is_absolute() && !roots.contains(&path) {
-            roots.push(path);
+        if path.is_absolute() && !roots.iter().any(|(_, root)| root == &path) {
+            roots.push((label.to_owned(), path));
         }
     }
-    if roots.is_empty() {
-        Err(io::Error::other("无法定位开始菜单"))
-    } else {
-        Ok(roots)
-    }
+    roots
 }
 
 /// Enumerate only .lnk files below the supplied roots. Individual unreadable folders
 /// and invalid shortcuts are skipped so one broken entry cannot hide the rest.
 fn scan(roots: &[PathBuf]) -> io::Result<Vec<Shortcut>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let mut pending: Vec<_> = roots.iter().cloned().map(|p| (p, 0)).collect();
@@ -197,9 +197,14 @@ pub fn with_link<T>(path: &Path, f: impl FnOnce(&Shortcut) -> io::Result<T>) -> 
     f(&link)
 }
 
-pub fn scan_start_menu() -> io::Result<Vec<Shortcut>> {
+pub fn scan_start_menu_from(roots: Vec<PathBuf>) -> io::Result<Vec<Shortcut>> {
     let _apartment = ComApartment::initialize()?;
-    scan(&start_menu_roots()?)
+    scan(&roots)
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn scan_start_menu() -> io::Result<Vec<Shortcut>> {
+    scan_start_menu_from(source_paths().into_iter().map(|(_, path)| path).collect())
 }
 
 pub fn is_shortcut(path: &Path) -> bool {

@@ -9,17 +9,21 @@ mod hotkey;
 mod icons;
 mod launch;
 mod library;
-mod picker;
+mod panel_layout;
 mod placement;
 mod reorder;
 mod search;
+mod side_panel;
 mod trash;
 mod workspace;
 use std::path::PathBuf;
 
-use cpui::{App, AppControl, IconName, Key, Options, Ui, Window};
+use cpui::{
+    App, AppControl, FileDialog, IconName, Key, Options, Scrollbar, ToastPosition, Ui, Window,
+};
 use hotkey::Hotkey;
 use launch::Target;
+use panel_layout::{Drawers, Panel, Source, Transfer};
 use std::{
     io,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -49,6 +53,9 @@ const APPS: [(&str, IconName, Target); 6] = [
 
 // Use logical pixels: let CPUI handle display scale. Limit one page to the icon cache capacity.
 const TILE_GAP: i32 = 12;
+fn drawer_hidden_offset(height: f32, travel: f32) -> f32 {
+    height.max(0.) * (1. - travel.clamp(0., 1.))
+}
 #[derive(Clone, Copy)]
 struct Grid {
     columns: usize,
@@ -83,12 +90,23 @@ fn tile_caption(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn caption(ui: &mut Ui<'_>, name: &str, text: &str, selected: bool) -> cpui::Response {
+    caption_with_opacity(ui, name, text, selected, 1.0)
+}
+
+pub(crate) fn caption_with_opacity(
+    ui: &mut Ui<'_>,
+    name: &str,
+    text: &str,
+    selected: bool,
+    opacity: f32,
+) -> cpui::Response {
     let theme = ui.theme();
     let color = if selected {
         theme.accent
     } else {
         theme.foreground
     };
+    let opacity = opacity.clamp(0.0, 1.0);
     ui.canvas(cpui::Sizing::FILL, 24.0)
         .focusable()
         .aria_label(name)
@@ -96,9 +114,28 @@ pub(crate) fn caption(ui: &mut Ui<'_>, name: &str, text: &str, selected: bool) -
         .paint(|p| {
             let font = cpui::Font::ui(13.0);
             let x = ((p.size().0 - p.measure(font, text)) * 0.5).max(0.0);
-            p.text(font, (x, 5.), text, cpui::Color::hex(0).alpha(0.19));
-            p.text(font, (x, 4.), text, color);
+            p.text(
+                font,
+                (x, 5.),
+                text,
+                cpui::Color::hex(0).alpha(0.19 * opacity),
+            );
+            p.text(font, (x, 4.), text, color.alpha(opacity));
         })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsPage {
+    #[default]
+    InterfaceStyle,
+    Hotkey,
+    Data,
+}
+
+impl SettingsPage {
+    fn first() -> Self {
+        Self::InterfaceStyle
+    }
 }
 
 fn symbol(ui: &mut Ui<'_>, entry: &Entry, icons: &icons::Icons, height: f32) {
@@ -112,11 +149,12 @@ fn symbol(ui: &mut Ui<'_>, entry: &Entry, icons: &icons::Icons, height: f32) {
         ui.icon(entry.icon).size(32).text_color(t.muted_foreground);
     }
 }
-// Position is a grid cell (possibly empty); NewFolder identifies an entry.
+// Position and Incoming identify grid cells; NewFolder identifies an entry.
 // Only one can be active. Neither changes the saved list during a drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GridPreview {
     Position(usize),
+    Incoming(usize),
     NewFolder(usize),
     Source,
 }
@@ -267,6 +305,13 @@ fn app_tile(
     }
     (label.clicked() || card.clicked(), card, label)
 }
+fn drop_placeholder(ui: &mut Ui<'_>) {
+    let fill = ui.theme().accent.alpha(0.18);
+    ui.column().fill().center().children(|ui| {
+        ui.column().size(54, 54).rounded_lg().bg(fill);
+    });
+}
+
 const GHOST_SIDE: f32 = 48.;
 fn ghost(ui: &mut Ui<'_>, icon: impl FnOnce(&mut Ui<'_>), description: impl FnOnce(&mut Ui<'_>)) {
     if !ui.is_dragging() || ui.drag_outside_window() {
@@ -388,9 +433,12 @@ struct Saved {
     removed: Option<(usize, String)>,
     layout: placement::Layout,
     items: Vec<Item>,
+    drawers: Drawers,
     focus: Option<usize>,
     inside: Option<usize>,
     leave: bool,
+    accepted: bool,
+    notice: Option<(String, bool)>,
 }
 
 #[derive(Default)]
@@ -405,7 +453,14 @@ struct Launcher {
     hotkey_text: String,
     hotkey_storage: Option<PathBuf>,
     recording_hotkey: bool,
+    settings_open: bool,
+    settings_page: SettingsPage,
+    auto_sort_confirm: bool,
+    notice: Vec<(String, bool, u64)>,
+    notice_serial: u64,
+    auto_sort_pending: bool,
     initialized: bool,
+    mouse_hook: Option<workspace::MouseHook>,
     fit_pending: bool,
     pending: Option<Receiver<io::Result<()>>>,
     error: Option<String>,
@@ -422,6 +477,10 @@ struct Launcher {
     catalog: catalog::Catalog,
     library_drag: Option<Vec<PathBuf>>,
     drawer: drawer::Drawer,
+    side_panel: side_panel::Panels,
+    drawer_entries: [Vec<Entry>; drawer::Edge::ALL.len()],
+    panel_drag: Option<Source>,
+    drawer_drag_fallback: Option<Source>,
     page_size: usize,
     folder: Option<folder_view::View>,
     searchable: Vec<Entry>,
@@ -439,9 +498,10 @@ impl Launcher {
             ..Self::default()
         };
         let loaded = library::location().and_then(|file| {
-            let list = library::load_layout(&file)?.map(|(items, layout)| {
-                state.layout = layout;
-                items
+            let list = library::load_workspace(&file)?.map(|workspace| {
+                state.layout = workspace.layout;
+                state.set_drawers(workspace.drawers);
+                workspace.items
             });
             state.storage = Some(file);
             Ok(list)
@@ -461,7 +521,7 @@ impl Launcher {
             Ok(None) => {}
             Err(e) => state.error = Some(format!("快捷键配置只读：{e}")),
         }
-        state.hotkey_text = state.hotkey_config.text().to_owned();
+        state.hotkey_text = state.hotkey_config.label();
         let paths = match loaded {
             Ok(Some(paths)) => paths,
             result => {
@@ -479,10 +539,10 @@ impl Launcher {
         state
     }
 
-    fn apply_hotkey(&mut self, waker: cpui::Waker) {
+    fn apply_hotkey(&mut self, waker: cpui::Waker) -> bool {
         let Some(config) = hotkey::Config::parse(&self.hotkey_text) else {
-            self.error = Some("快捷键格式无效。请使用 Ctrl+Alt+Space 或 Ctrl+Shift+F8".into());
-            return;
+            self.error = Some("快捷键格式无效。请按下一个按键或组合键".into());
+            return false;
         };
         let previous_config = self.hotkey_config.clone();
         let previous = self.hotkey.take();
@@ -490,22 +550,30 @@ impl Launcher {
         let Some(next) = Hotkey::register(waker.clone(), &config) else {
             self.hotkey = Hotkey::register(waker, &previous_config);
             self.error = Some("快捷键注册失败，可能已被其他程序占用".into());
-            return;
+            return false;
         };
         self.hotkey_config = config;
-        self.hotkey_text = self.hotkey_config.text().to_owned();
+        self.hotkey_text = self.hotkey_config.label();
         self.hotkey = Some(next);
         if let Some(path) = &self.hotkey_storage
             && let Err(e) = library::save_hotkey(path, self.hotkey_config.text())
         {
             self.error = Some(format!("快捷键已生效，但保存失败：{e}"));
-            return;
+            return false;
         }
         if self.hotkey_storage.is_none() {
             self.error = Some("快捷键已生效，但配置目录不可写，重启后不会保留".into());
-            return;
+            return false;
         }
         self.error = None;
+        self.push_notice("快捷键已保存", true);
+        true
+    }
+
+    fn push_notice(&mut self, message: impl Into<String>, success: bool) {
+        let serial = self.notice_serial;
+        self.notice_serial = self.notice_serial.wrapping_add(1);
+        self.notice.push((message.into(), success, serial));
     }
 
     fn set_items(&mut self, items: Vec<Item>) {
@@ -513,8 +581,27 @@ impl Launcher {
             .into_iter()
             .map(|item| Entry::from_item(item, &self.defaults))
             .collect();
-        self.searchable = self.entries.iter().flat_map(Entry::apps).cloned().collect();
+        self.searchable = self
+            .entries
+            .iter()
+            .flat_map(Entry::apps)
+            .chain(
+                self.drawer_entries
+                    .iter()
+                    .flat_map(|list| list.iter().flat_map(Entry::apps)),
+            )
+            .cloned()
+            .collect();
     }
+
+    fn set_drawers(&mut self, drawers: Drawers) {
+        self.drawer_entries = drawers.map(|list| {
+            list.into_iter()
+                .map(|item| Entry::from_item(item, &self.defaults))
+                .collect()
+        });
+    }
+
     fn change(&mut self, change: Change, waker: cpui::Waker) {
         let Some(file) = self.storage.clone() else {
             return;
@@ -570,6 +657,10 @@ impl Launcher {
                 .map(|e| (*i, format!("已移除「{}」", tile_caption(&e.label)))),
             _ => None,
         };
+        let mut drawers: Drawers = self
+            .drawer_entries
+            .each_ref()
+            .map(|list| list.iter().map(Entry::snapshot).collect());
         let (tx, rx) = mpsc::channel();
         self.error = None;
         let task = thread::Builder::new()
@@ -580,29 +671,139 @@ impl Launcher {
                         Change::SortInside(i, drag, gap) => items
                             .get(*i)
                             .and_then(|e| reorder::destination(drag.index, *gap, e.paths().len())),
+                        Change::SortDrawerInside(edge, index, drag, gap) => drawers
+                            .get(edge.index())
+                            .and_then(|list| list.get(*index))
+                            .and_then(|item| {
+                                reorder::destination(drag.index, *gap, item.paths().len())
+                            }),
+                        _ => None,
+                    };
+                    let accepted = matches!(
+                        &change,
+                        Change::Remove(_) | Change::RemoveMember(..) | Change::RemoveDrawer(..)
+                    );
+                    let notice = match &change {
+                        Change::ClearMain => Some(("主界面已清理".into(), true)),
+                        Change::ClearDrawer(edge) => Some((
+                            match edge {
+                                drawer::Edge::Left => "左边抽屉已清理",
+                                drawer::Edge::Top => "顶部抽屉已清理",
+                                drawer::Edge::Right => "右边抽屉已清理",
+                            }
+                            .to_owned(),
+                            true,
+                        )),
                         _ => None,
                     };
                     let mut leave = restore
                         || matches!(
                             &change,
-                            Change::Extract(..) | Change::Dissolve(..) | Change::Remove(_)
+                            Change::Extract(..)
+                                | Change::Dissolve(..)
+                                | Change::ExtractDrawer(..)
+                                | Change::DissolveDrawer(..)
+                                | Change::Remove(_)
+                                | Change::ClearMain
+                                | Change::ClearDrawer(..)
                         );
                     if let Change::RemoveMember(i, _) = &change {
                         leave = items.get(*i).is_some_and(|e| e.paths().len() == 2);
                     }
-                    let focus = if restore {
-                        restore_focus
-                    } else {
-                        layout.apply(&mut items, change)?
+                    let in_drawer = |path: &std::path::Path| {
+                        drawers
+                            .iter()
+                            .flatten()
+                            .flat_map(Item::paths)
+                            .any(|p| panel_layout::matches_path(p.as_path(), path))
                     };
-                    library::save_layout(&file, &items, &layout)?;
+                    let focus = match change {
+                        Change::Restore => restore_focus,
+                        Change::Transfer(transfer) => {
+                            panel_layout::apply(&mut items, &mut layout, &mut drawers, transfer)?
+                        }
+                        Change::RenameDrawer(edge, index, name) => {
+                            panel_layout::apply_folder_edit(
+                                &mut drawers,
+                                edge,
+                                index,
+                                Change::Rename(0, name),
+                            )?;
+                            None
+                        }
+                        Change::ExtractDrawer(edge, index, child) => {
+                            panel_layout::extract_folder_member(
+                                &mut items,
+                                &mut layout,
+                                &mut drawers,
+                                edge,
+                                index,
+                                child,
+                            )?
+                        }
+                        Change::SortDrawerInside(edge, index, drag, gap) => {
+                            panel_layout::apply_folder_edit(
+                                &mut drawers,
+                                edge,
+                                index,
+                                Change::SortInside(0, drag, gap),
+                            )?;
+                            None
+                        }
+                        Change::RemoveDrawer(edge, index) => {
+                            let list = drawers.get_mut(edge.index()).ok_or_else(|| {
+                                io::Error::other("抽屉位置已失效，应用入口未移除")
+                            })?;
+                            if index >= list.len() {
+                                return Err(io::Error::other("抽屉位置已失效，应用入口未移除"));
+                            }
+                            list.remove(index);
+                            None
+                        }
+                        Change::ClearMain => {
+                            items.clear();
+                            if layout.manual() {
+                                layout.0 = Some(Vec::new());
+                            }
+                            None
+                        }
+                        Change::ClearDrawer(edge) => {
+                            drawers[edge.index()].clear();
+                            None
+                        }
+                        Change::DissolveDrawer(edge, index) => {
+                            panel_layout::apply_folder_edit(
+                                &mut drawers,
+                                edge,
+                                index,
+                                Change::Dissolve(0),
+                            )?;
+                            None
+                        }
+                        Change::Add(path) if in_drawer(&path) => {
+                            return Err(io::Error::other("该应用已在抽屉中"));
+                        }
+                        Change::Import(mut links) => {
+                            links.retain(|p| !in_drawer(p));
+                            layout.apply(&mut items, Change::Import(links))?
+                        }
+                        Change::ImportAt(mut links, slot) => {
+                            links.retain(|p| !in_drawer(p));
+                            layout.apply(&mut items, Change::ImportAt(links, slot))?
+                        }
+                        change => layout.apply(&mut items, change)?,
+                    };
+                    library::save_workspace(&file, &items, &layout, &drawers)?;
                     Ok(Saved {
                         removed,
                         layout,
                         items,
+                        drawers,
                         focus,
                         inside,
                         leave,
+                        accepted,
+                        notice,
                     })
                 })();
                 let _ = tx.send(result);
@@ -627,7 +828,11 @@ impl Launcher {
             return;
         }
         ui.request_repaint_after(remaining);
-        if self.saving.is_some() || self.pending.is_some() || ui.is_dragging() || self.catalog.open
+        if self.saving.is_some()
+            || self.pending.is_some()
+            || ui.is_dragging()
+            || self.catalog.open
+            || self.side_panel.open()
         {
             return;
         }
@@ -668,37 +873,52 @@ impl Launcher {
                 removed,
                 layout,
                 items,
+                drawers,
                 focus,
                 inside,
                 leave,
+                accepted,
+                notice,
             }) => {
+                if accepted {
+                    self.bin.accepted();
+                }
+                let (message, success) = notice.unwrap_or_else(|| ("保存成功".into(), true));
+                self.push_notice(message, success);
                 self.search.clear();
                 self.focus_search = true;
                 // Move the pre-save snapshot into a single timed undo slot only
                 // once the atomic disk replacement has succeeded.
-                self.undo = removed.map(|(index, message)| {
-                    self.bin.accepted();
-                    Undo {
-                        until: std::time::Instant::now() + std::time::Duration::from_secs(5),
-                        focus: self.layout.cell(index),
-                        layout: std::mem::take(&mut self.layout),
-                        entries: std::mem::take(&mut self.entries),
-                        message,
-                    }
+                self.undo = removed.map(|(index, message)| Undo {
+                    until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    focus: self.layout.cell(index),
+                    layout: std::mem::take(&mut self.layout),
+                    entries: std::mem::take(&mut self.entries),
+                    message,
                 });
-                self.icons
-                    .retain(|key| items.iter().flat_map(Item::paths).any(|p| p == key));
+                self.icons.retain(|key| {
+                    items
+                        .iter()
+                        .flat_map(Item::paths)
+                        .chain(drawers.iter().flatten().flat_map(Item::paths))
+                        .any(|p| p == key)
+                });
                 self.layout = layout;
                 self.preview = None;
+                self.set_drawers(drawers);
                 self.set_items(items);
                 if leave {
                     self.folder = None;
                 }
                 if let Some(view) = &mut self.folder {
+                    let folder = match view.location() {
+                        Panel::Main => self.entries.get(view.index),
+                        Panel::Drawer(edge) => self.drawer_entries[edge.index()].get(view.index),
+                    };
                     if let Some(target) = inside {
                         view.saved_order(target);
-                    } else {
-                        view.saved_name(&self.entries[view.index].label);
+                    } else if let Some(folder) = folder {
+                        view.saved_name(&folder.label);
                     }
                 }
                 let size = self.page_size.max(1);
@@ -706,9 +926,13 @@ impl Launcher {
                     .map(|i| i / size)
                     .unwrap_or(self.page)
                     .min(self.layout.len(self.entries.len()).saturating_sub(1) / size);
-                self.catalog.sync(&self.entries);
+                self.catalog.sync(&self.searchable);
             }
-            Err(err) => self.error = Some(err.to_string()),
+            Err(err) => {
+                let message = err.to_string();
+                self.error = Some(message.clone());
+                self.push_notice(message, false);
+            }
         }
     }
 
@@ -717,11 +941,12 @@ impl Launcher {
             return;
         }
         self.error = None;
+        let roots = self.catalog.scan_roots();
         let (send, receive) = mpsc::channel();
         match thread::Builder::new()
             .name("start-menu-scan".into())
             .spawn(move || {
-                let _ = send.send(discovery::scan_start_menu());
+                let _ = send.send(discovery::scan_start_menu_from(roots));
                 waker.wake();
             }) {
             Ok(_) => self.discovery = Some(receive),
@@ -740,7 +965,7 @@ impl Launcher {
         };
         self.discovery = None;
         match result {
-            Ok(shortcuts) => self.catalog.replace(shortcuts, &self.entries),
+            Ok(shortcuts) => self.catalog.replace(shortcuts, &self.searchable),
             Err(err) => self.error = Some(format!("无法扫描开始菜单：{err}")),
         }
     }
@@ -872,6 +1097,13 @@ fn shelf_bounds(width: f32, height: f32) -> cpui::Rect {
 
 #[cfg(test)]
 #[test]
+fn bottom_drawer_is_fully_hidden_when_closed() {
+    assert_eq!(drawer_hidden_offset(400., 0.), 400.);
+    assert_eq!(drawer_hidden_offset(400., 1.), 0.);
+}
+
+#[cfg(test)]
+#[test]
 fn drawer_boundary_and_full_window_grid() {
     for (width, height) in [
         (1920., 1032.),
@@ -928,6 +1160,7 @@ impl App for Launcher {
         if result == Some(true) {
             self.catalog.close();
             self.drawer = drawer::Drawer::default();
+            self.side_panel.close();
             self.library_drag = None;
             self.folder = None;
             self.search.clear();
@@ -935,6 +1168,11 @@ impl App for Launcher {
         }
         if toggle {
             if app.is_window_visible(Window::MAIN) {
+                self.mouse_hook = None;
+                self.panel_drag = None;
+                self.side_panel.close();
+                self.settings_open = false;
+                self.settings_page = SettingsPage::first();
                 app.hide_window(Window::MAIN);
             } else {
                 if !workspace::fit_to_cursor() {
@@ -952,11 +1190,21 @@ impl App for Launcher {
             self.focus_search = true;
             app.focus_window(Window::MAIN);
         } else if result == Some(true) {
+            self.mouse_hook = None;
+            self.settings_open = false;
+            self.settings_page = SettingsPage::first();
             if self.hotkey.is_some() {
                 app.hide_window(Window::MAIN);
             } else {
                 app.minimize_window(Window::MAIN);
             }
+        }
+        if app.is_window_visible(Window::MAIN) {
+            if self.mouse_hook.is_none() {
+                self.mouse_hook = workspace::MouseHook::install(app.waker()).ok();
+            }
+        } else {
+            self.mouse_hook = None;
         }
     }
 
@@ -965,6 +1213,8 @@ impl App for Launcher {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_toast_position(ToastPosition::TopCenter);
+        ui.set_decorations(false);
         let busy = self.saving.is_some() || self.pending.is_some();
         if let Some(hwnd) = workspace::main_window() {
             workspace::normalize_borderless(hwnd);
@@ -980,24 +1230,25 @@ impl App for Launcher {
                 self.hotkey = Hotkey::register(ui.waker(), &self.hotkey_config);
                 dismiss = false;
                 ui.request_repaint();
-            } else if let Some(shortcut) = ui
-                .input()
-                .shortcuts
-                .iter()
-                .find(|shortcut| shortcut.mods.ctrl || shortcut.mods.alt || shortcut.mods.shift)
-            {
-                let captured = shortcut.to_string();
-                self.recording_hotkey = false;
-                self.hotkey_text = captured;
-                self.apply_hotkey(ui.waker());
+            } else if let Some(shortcut) = ui.input().shortcuts.first() {
+                // The pressed key is copied into the focused field before applying it, so the
+                // user gets immediate visual feedback instead of a separate preview chip.
+                self.hotkey_text = shortcut.to_string();
                 ui.request_repaint();
             }
         }
-        if !ui.is_dragging() {
+        if !ui.is_dragging() && !ui.input().released {
             self.drag_cancelled = false;
         }
-        if dismiss && (ui.is_dragging() || self.library_drag.is_some() || self.bin.active()) {
+        if dismiss
+            && (ui.is_dragging()
+                || self.panel_drag.is_some()
+                || self.library_drag.is_some()
+                || self.bin.active())
+        {
             self.library_drag = None;
+            self.panel_drag = None;
+            self.drawer_drag_fallback = None;
             self.catalog.pressed = None;
             self.drag_cancelled = true;
 
@@ -1005,35 +1256,95 @@ impl App for Launcher {
             ui.request_repaint();
         }
         let (width, height) = ui.window_size();
+        let pointer = workspace::pointer_in_main_window(width, height);
+        // Keep blocking the covered area on the frame that closes the overlay.
+        let was_over_side = self.side_panel.covers((width, height), pointer);
+        if self.side_panel.open() && dismiss {
+            self.side_panel.close();
+            self.focus_search = true;
+            dismiss = false;
+            ui.request_repaint();
+        }
         let pad = (width * 0.035).clamp(14., 64.);
-        let scope = self.folder.as_ref().map(|view| view.index);
-        let (entries, capacity) = if let Some(i) = scope {
+        let scope = self
+            .folder
+            .as_ref()
+            .filter(|view| matches!(view.location(), Panel::Main))
+            .map(|view| view.index);
+        let (entries, capacity) = if let Some(view) = self.folder.as_ref() {
+            let folder = match view.location() {
+                Panel::Main => self.entries.get(view.index),
+                Panel::Drawer(edge) => self.drawer_entries[edge.index()].get(view.index),
+            };
+            let members = folder.map_or(&[][..], |entry| entry.members.as_slice());
             (
-                &self.entries[i].members,
-                folder_view::geometry(width, height, self.entries[i].members.len())
+                members,
+                folder_view::geometry(width, height, members.len())
                     .1
                     .capacity,
             )
         } else {
-            (&self.entries, main_grid(width, height, pad).0.capacity)
+            (
+                self.entries.as_slice(),
+                main_grid(width, height, pad).0.capacity,
+            )
         };
         let allowed = !locked
             && !dismiss
             && !self.drag_cancelled
             && !self.catalog.open
-            && !self.search.active();
-        let removal = self
-            .bin
-            .update(ui, scope, entries, capacity, allowed, &self.icons);
+            && !was_over_side
+            && !self.search.active()
+            && self.folder.is_none();
+        if ui.drag_outside_window() || self.drag_cancelled {
+            self.drawer_drag_fallback = None;
+        } else if let Some(source) = ui.drag_payload::<Source>() {
+            self.drawer_drag_fallback = Some(source.clone());
+        }
+        let drawer_fallback = ui
+            .drag_payload::<Source>()
+            .or(self.drawer_drag_fallback.as_ref());
+        let removal = self.bin.update(
+            ui,
+            scope,
+            entries,
+            &self.drawer_entries,
+            capacity,
+            allowed || self.side_panel.open(),
+            drawer_fallback,
+            &self.icons,
+        );
         let hot = self.bin.hot() || removal.is_some();
-        if let Some(i) = removal {
-            let change = scope.map_or(Change::Remove(i), |parent| Change::RemoveMember(parent, i));
+        let removing = removal.is_some();
+        if ui.input().released && !ui.is_dragging() {
+            self.drawer_drag_fallback = None;
+        }
+        if let Some(removal) = removal {
+            let change = match removal {
+                trash::Removal::Main {
+                    index,
+                    parent: None,
+                } => Change::Remove(index),
+                trash::Removal::Main {
+                    index,
+                    parent: Some(parent),
+                } => Change::RemoveMember(parent, index),
+                trash::Removal::Drawer { edge, index } => Change::RemoveDrawer(edge, index),
+            };
             self.change(change, ui.waker());
         }
-        let busy = busy || removal.is_some();
+        let busy = busy || removing;
         let locked = locked || busy;
-        let modal = self.folder.is_some();
-        let folder_dismiss = modal && dismiss;
+        let folder_modal = self.folder.is_some();
+        let settings_modal = self.settings_open;
+        let modal = folder_modal || settings_modal;
+        let folder_dismiss = folder_modal && dismiss;
+        if settings_modal && dismiss {
+            self.settings_open = false;
+            dismiss = false;
+            self.focus_search = true;
+            ui.request_repaint();
+        }
         if modal {
             dismiss = false;
         }
@@ -1055,33 +1366,64 @@ impl App for Launcher {
         let mut launch = None;
         let mut scan_library = false;
         let mut close_library = false;
+        let drawer = shelf_bounds(width, height);
+        let inside = ui.pointer().is_some_and(|(x, y)| drawer.contains(x, y));
+        drawer::Drawer::track_edges(ui, width, height);
+        // CPUI no longer exposes the live payload on mouse-up. Use a snapshot
+        // from the immediately preceding drag frame, not a fresh click.
+        let transfer_allowed = !locked
+            && !self.catalog.open
+            && !self.search.active()
+            && !self.drag_cancelled
+            && !self.recording_hotkey
+            && pointer.is_some()
+            && ui.pointer().is_some()
+            && !ui.drag_outside_window();
+        let release = if transfer_allowed && ui.input().released && !ui.is_dragging() {
+            self.panel_drag
+                .take()
+                .filter(|source| source.panel != Panel::Main || source.drag.capacity == capacity)
+        } else {
+            self.panel_drag = if transfer_allowed {
+                ui.drag_payload::<Source>().cloned().or_else(|| {
+                    let drag = ui.drag_payload::<reorder::Drag>()?;
+                    let entry = self.entries.get(drag.index)?;
+                    drag.valid(capacity, Some(entry.path.as_path()))
+                        .then(|| Source {
+                            panel: Panel::Main,
+                            drag: drag.clone(),
+                            groupable: entry.members.is_empty(),
+                        })
+                })
+            } else {
+                None
+            };
+            None
+        };
+        let carrying = self.panel_drag.is_some() || release.is_some();
+        let may_open = !modal
+            && !dismiss
+            && !busy
+            && !self.recording_hotkey
+            && (!self.bin.active() || carrying && !hot)
+            && !self.drag_cancelled
+            && self.library_drag.is_none();
+        let side_was_open = self.side_panel.open();
+        self.side_panel
+            .update(ui, may_open && !self.catalog.open, pointer, carrying);
+        if side_was_open && !self.side_panel.open() {
+            self.focus_search = true;
+        }
+        let over_side = was_over_side || self.side_panel.covers((width, height), pointer);
+        let over_drawer = (self.catalog.open && inside) || over_side;
         let dropped = ui.dropped_files();
-        if !locked && !dropped.is_empty() {
+        if !locked && !over_side && !dropped.is_empty() {
             if dropped.len() == 1 {
                 action = Some(Change::Add(dropped[0].clone()));
             } else {
                 self.error = Some("请一次拖入一个 .exe 文件".into());
             }
         }
-
-        let drawer = shelf_bounds(width, height);
-        let inside = ui.pointer().is_some_and(|(x, y)| drawer.contains(x, y));
-        let may_open = !modal
-            && !self.catalog.open
-            && !close_library
-            && !dismiss
-            && !busy
-            && !self.bin.active()
-            && removal.is_none()
-            && !self.drag_cancelled
-            && self.library_drag.is_none();
-        if self.drawer.trigger(ui, may_open) {
-            self.catalog.open = true;
-            self.catalog.focus = true;
-            self.focus_search = false;
-            scan_library = !self.catalog.loaded;
-        }
-        let over_drawer = self.catalog.open && inside;
         let (grid, compact) = main_grid(width, height, pad);
         if self.page_size != grid.capacity {
             self.page = (self.page * self.page_size) / grid.capacity;
@@ -1100,23 +1442,27 @@ impl App for Launcher {
                     .children(|ui| {
                         ui.row().w_fill().gap(6).children(|ui| {
                             ui.heading("快速启动");
-                            ui.spacer();
-                            let toggle = ui
-                                .button(if self.layout.manual() {
-                                    "自动排列：关"
-                                } else {
-                                    "自动排列：开"
-                                })
-                                .disabled(locked || self.search.active())
-                                .response();
-                            ui.tooltip(
-                                &toggle,
-                                "关闭后可拖至任意空格；重新开启会按现有顺序收紧空位",
-                            );
-                            if toggle.clicked() {
-                                action = Some(Change::Manual(!self.layout.manual()));
+                            if ui
+                                .button("设置")
+                                .small()
+                                .ghost()
+                                .disabled(busy || over_side)
+                                .clicked()
+                            {
+                                self.settings_open = true;
+                                self.catalog.close();
+                                self.side_panel.close();
+                                self.focus_search = false;
+                                ui.request_repaint();
                             }
-                            if ui.button("应用库").icon(IconName::Folder).clicked() {
+                            ui.spacer();
+                            if ui
+                                .button("应用库")
+                                .icon(IconName::Folder)
+                                .disabled(over_side)
+                                .clicked()
+                            {
+                                self.side_panel.close();
                                 if self.catalog.open {
                                     close_library = true;
                                 } else {
@@ -1126,6 +1472,7 @@ impl App for Launcher {
 
                                     self.focus_search = false;
                                     scan_library = !self.catalog.loaded;
+                                    self.catalog.icons.recover_if_disabled();
                                     ui.request_repaint();
                                 }
                             }
@@ -1135,10 +1482,12 @@ impl App for Launcher {
                                 .disabled(locked)
                                 .clicked()
                             {
-                                match picker::choose() {
-                                    Ok(Some(path)) => action = Some(Change::Add(path)),
-                                    Ok(None) => {}
-                                    Err(e) => self.error = Some(e.to_string()),
+                                ui.show_file_dialog(
+                                    "add-file",
+                                    FileDialog::open_file().filter("应用程序", &["exe"]),
+                                );
+                                if let Some(hwnd) = workspace::main_window() {
+                                    workspace::raise_file_dialog_owner(hwnd);
                                 }
                             }
 
@@ -1154,7 +1503,10 @@ impl App for Launcher {
                         });
                         {
                             let mut submit = false;
-                            let searching = self.search.active() && !busy && !self.catalog.open;
+                            let searching = self.search.active()
+                                && !busy
+                                && !self.catalog.open
+                                && !self.side_panel.open();
                             let delta = if searching && ui.take_key(Key::Down) {
                                 1
                             } else if searching && ui.take_key(Key::Up) {
@@ -1165,31 +1517,25 @@ impl App for Launcher {
                             ui.row().w_fill().gap(6).children(|ui| {
                                 let response = ui
                                     .text_input(&mut self.search.text)
+                                    .unframed()
                                     .placeholder("搜索应用名称")
                                     .icon(IconName::Search)
                                     .w_fill()
                                     .autofocus()
                                     .response();
-                                if self.focus_search && !self.catalog.open && !modal {
+                                if self.focus_search
+                                    && !self.catalog.open
+                                    && !self.side_panel.open()
+                                    && !modal
+                                {
                                     ui.focus(&response);
                                     self.focus_search = false;
                                 }
                                 submit = response.submitted();
-                                if ui
-                                    .button("清空")
-                                    .ghost()
-                                    .disabled(self.search.text.is_empty())
-                                    .clicked()
-                                {
-                                    self.search.clear();
-                                    self.focus_search = true;
-                                    submit = false;
-                                    ui.request_repaint();
-                                }
                             });
                             self.search.refresh(&self.searchable);
                             self.search.step(delta);
-                            if submit && !busy && !self.catalog.open {
+                            if submit && !busy && !self.catalog.open && !self.side_panel.open() {
                                 launch = self
                                     .search
                                     .selected()
@@ -1257,16 +1603,30 @@ impl App for Launcher {
                         self.tracking.frame(ui, reorderable && !over_drawer && !hot);
                         let mut next_preview = None;
                         let mut import_slot = None;
+                        let drawer_source = |source: &&Source| {
+                            reorderable && !over_drawer && matches!(source.panel, Panel::Drawer(_))
+                        };
+                        let drawer_release = release.as_ref().filter(drawer_source);
+                        let drawer_hover = self.panel_drag.as_ref().filter(drawer_source);
+                        let incoming = match self.preview {
+                            Some(GridPreview::Incoming(slot)) if drawer_hover.is_some() => {
+                                Some(slot)
+                            }
+                            _ => None,
+                        };
                         let library_release = ui.input().released
                             && !over_drawer
                             && !self.search.active()
                             && (self.library_drag.is_some() || self.catalog.pressed.is_some());
                         let (_, area) = ui.column().fill().children_with_response(|ui| {
                             if visible.is_empty()
+                                && incoming.is_none()
                                 && (!manual
                                     || (display.is_empty()
                                         && self.library_drag.is_none()
-                                        && self.catalog.pressed.is_none()))
+                                        && self.catalog.pressed.is_none()
+                                        && drawer_hover.is_none()
+                                        && drawer_release.is_none()))
                             {
                                 ui.column().fill().center().gap(10).children(|ui| {
                                     let color = ui.theme().muted_foreground;
@@ -1289,7 +1649,14 @@ impl App for Launcher {
                                 .w_fill()
                                 .gap(TILE_GAP)
                                 .children(|ui| {
-                                    let slots = if manual { grid.capacity } else { visible.len() };
+                                    let slots = if manual {
+                                        grid.capacity
+                                    } else {
+                                        let extra = incoming.is_some_and(|slot| {
+                                            (start..start + grid.capacity).contains(&slot)
+                                        });
+                                        (visible.len() + usize::from(extra)).min(grid.capacity)
+                                    };
                                     for (local, value) in visible
                                         .iter()
                                         .copied()
@@ -1301,7 +1668,7 @@ impl App for Launcher {
                                         let original = if manual {
                                             self.layout.at(slot, total)
                                         } else {
-                                            Some(value)
+                                            (local < visible.len()).then_some(value)
                                         };
                                         let position = GridPreview::position(self.preview);
                                         let shown = if let Some(drag) = &moving {
@@ -1320,24 +1687,46 @@ impl App for Launcher {
                                                     Some(GridPreview::Position(to)) => {
                                                         placement::preview(slot, drag.index, to)
                                                     }
-                                                    Some(GridPreview::NewFolder(_)) | None => {
-                                                        folder_preview_entry(
-                                                            slot, drag.index, total,
-                                                        )
-                                                    }
+                                                    Some(
+                                                        GridPreview::NewFolder(_)
+                                                        | GridPreview::Incoming(_),
+                                                    )
+                                                    | None => folder_preview_entry(
+                                                        slot, drag.index, total,
+                                                    ),
                                                     Some(GridPreview::Source) => original
                                                         .filter(|&index| index != drag.index),
                                                 }
                                             }
+                                        } else if let Some(to) = incoming
+                                            && !manual
+                                        {
+                                            placement::incoming_preview(slot, to, total)
                                         } else {
                                             original
                                         };
+                                        let show_placeholder = incoming == Some(slot)
+                                            || (!over_drawer
+                                                && !hot
+                                                && moving.as_ref().is_some_and(|drag| {
+                                                    let target = match self.preview {
+                                                        Some(GridPreview::Source) => {
+                                                            Some(self.layout.cell(drag.index))
+                                                        }
+                                                        _ => position,
+                                                    };
+                                                    target == Some(slot)
+                                                }));
                                         // Keep the drop surface fixed while only the content moves.
                                         let (tile, cell) = ui.key(("slot", slot), |ui| {
                                             ui.column()
                                                 .w_fill()
                                                 .h(grid.tile)
                                                 .children_with_response(|ui| {
+                                                    if show_placeholder {
+                                                        drop_placeholder(ui);
+                                                        return None;
+                                                    }
                                                     shown.and_then(|index| {
                                                         display.get(index).map(|entry| {
                                                             let (clicked, card, label) = ui.key(
@@ -1367,6 +1756,7 @@ impl App for Launcher {
                                                             if !over_drawer
                                                                 && reorderable
                                                                 && moving.is_none()
+                                                                && drawer_hover.is_none()
                                                             {
                                                                 let pickup = || reorder::Drag {
                                                                     index,
@@ -1384,7 +1774,11 @@ impl App for Launcher {
                                                     })
                                                 })
                                         });
-                                        if library_release && let Some((x, y)) = ui.pointer() {
+                                        if (library_release
+                                            || drawer_hover.is_some()
+                                            || drawer_release.is_some())
+                                            && let Some((x, y)) = ui.pointer()
+                                        {
                                             let rect = cell.rect();
                                             let half = TILE_GAP as f32 / 2.;
                                             if x >= rect.x - half
@@ -1425,6 +1819,7 @@ impl App for Launcher {
                                         }
                                         if let Some((true, index)) = tile
                                             && !library_release
+                                            && release.is_none()
                                             && !over_drawer
                                             && !busy
                                             && moving.is_none()
@@ -1433,11 +1828,15 @@ impl App for Launcher {
                                         {
                                             let entry = &display[index];
                                             if !entry.members.is_empty() {
-                                                self.folder =
-                                                    Some(folder_view::View::new(index, entry));
+                                                self.folder = Some(folder_view::View::new(
+                                                    Panel::Main,
+                                                    index,
+                                                    entry,
+                                                ));
                                                 self.focus_search = false;
 
                                                 self.catalog.close();
+                                                self.side_panel.close();
                                                 self.error = None;
                                                 ui.request_repaint();
                                             } else {
@@ -1468,10 +1867,35 @@ impl App for Launcher {
                                 }
                             }
                         }
+                        if (drawer_hover.is_some() || drawer_release.is_some())
+                            && ui
+                                .pointer()
+                                .is_some_and(|(x, y)| area.rect().contains(x, y))
+                        {
+                            let fallback = if manual {
+                                start
+                            } else {
+                                (start + grid.capacity).min(total)
+                            };
+                            let slot = import_slot.unwrap_or(fallback);
+                            if let Some(source) = drawer_release {
+                                action = Some(Change::Transfer(Transfer {
+                                    source: source.clone(),
+                                    target: Panel::Main,
+                                    slot,
+                                    group: false,
+                                }));
+                                launch = None;
+                            } else {
+                                next_preview = Some(GridPreview::Incoming(
+                                    self.layout.insertion_cell(slot, total),
+                                ));
+                            }
+                        }
                         if moving.is_none() || hint.is_none() {
                             self.hover = Default::default();
                         }
-                        if moving.is_none() {
+                        if moving.is_none() && drawer_hover.is_none() {
                             next_preview = None;
                         }
                         if self.preview != next_preview {
@@ -1513,15 +1937,6 @@ impl App for Launcher {
                             }
                         }
                         ui.row().w_fill().gap(6).children(|ui| {
-                            if self.saving.is_some() {
-                                ui.text("正在保存…").muted();
-                            } else if self.search.active() {
-                                ui.text(format_args!("{} 项 · ↑ ↓ 选择 · Enter 启动", total))
-                                    .muted();
-                            } else {
-                                ui.text(format_args!("共 {} 个应用", self.searchable.len()))
-                                    .muted();
-                            }
                             ui.spacer();
                             if pages > 1 {
                                 let previous = ui
@@ -1591,7 +2006,7 @@ impl App for Launcher {
                             }
                         } else if let Some(drag) = moving {
                             launch = None;
-                            if !hot {
+                            if !hot && !over_side {
                                 floating(
                                     ui,
                                     &self.entries[drag.index],
@@ -1600,72 +2015,32 @@ impl App for Launcher {
                                 );
                             }
                         }
-                        if !compact {
-                            ui.separator();
-                            ui.row().w_fill().gap(6).children(|ui| {
-                                ui.text("显示/隐藏").muted();
-                                let shortcut = ui
-                                    .text_input(&mut self.hotkey_text)
-                                    .placeholder("Ctrl+Alt+Space")
-                                    .w(180.)
-                                    .response();
-                                ui.kbd(self.hotkey_config.label());
-                                if self.recording_hotkey {
-                                    ui.text("按下组合键，Esc 取消").muted();
-                                    if ui.button("取消录制").small().clicked() {
-                                        self.recording_hotkey = false;
-                                        self.hotkey =
-                                            Hotkey::register(ui.waker(), &self.hotkey_config);
-                                    }
-                                } else {
-                                    if ui.button("录制").small().clicked() {
-                                        self.hotkey = None;
-                                        self.recording_hotkey = true;
-                                        self.hotkey_text.clear();
-                                    }
-                                    if ui.button("应用").small().clicked() || shortcut.submitted()
-                                    {
-                                        self.apply_hotkey(ui.waker());
-                                    }
-                                }
-                                ui.spacer();
-                                let label = if self.search.active() {
-                                    "清空  Esc"
-                                } else if self.hotkey.is_some() {
-                                    "收起  Esc"
-                                } else {
-                                    "最小化  Esc"
-                                };
-                                if ui.button(label).ghost().clicked() {
-                                    if self.search.active() {
-                                        self.search.clear();
-                                        self.focus_search = true;
-                                        ui.request_repaint();
-                                    } else {
-                                        dismiss = true;
-                                    }
-                                }
-                            });
-                        }
                         if let Some(error) = &self.error {
                             let color = ui.theme().danger;
                             ui.text(error).text_color(color).truncate();
                         }
                     });
             });
-        if modal && let Some(view) = &mut self.folder {
+        if folder_modal && let Some(view) = &mut self.folder {
             let index = view.index;
-            let out = ui.key(("folder", index), |ui| {
-                view.show(
-                    ui,
-                    &self.entries[index],
-                    &mut self.icons,
-                    folder_locked || self.drag_cancelled,
-                    hot,
-                    self.error.as_deref(),
-                    folder_dismiss,
-                )
-            });
+            let folder = match view.location() {
+                Panel::Main => &self.entries[index],
+                Panel::Drawer(edge) => &self.drawer_entries[edge.index()][index],
+            };
+            let out = ui.key(
+                ("folder", index, matches!(view.location(), Panel::Drawer(_))),
+                |ui| {
+                    view.show(
+                        ui,
+                        folder,
+                        &mut self.icons,
+                        folder_locked || self.drag_cancelled,
+                        hot,
+                        self.error.as_deref(),
+                        folder_dismiss,
+                    )
+                },
+            );
             if out.back && !folder_busy {
                 self.folder = None;
                 self.error = None;
@@ -1681,13 +2056,16 @@ impl App for Launcher {
         }
         let was_open = self.catalog.open;
         let travel = self.drawer.fraction(ui, was_open);
-        let visible_height = drawer.h * travel;
-        if travel > 0. && drawer.h > 0. {
+        let hidden_offset = drawer_hidden_offset(drawer.h, travel);
+        let shelf_shadow = drawer::shadow(travel, (0., -1.));
+        if (was_open || travel > 0.) && drawer.h > 0. {
             let shelf = drawer.h;
-            ui.overlay(cpui::Place::At(drawer.x, height - visible_height))
+            ui.overlay(cpui::Place::Edge(cpui::Side::Bottom))
+                .offset(0., hidden_offset)
                 .w(drawer.w)
-                .h(visible_height)
+                .h(shelf)
                 .bg_surface()
+                .box_shadow(shelf_shadow)
                 .disabled(!was_open)
                 .gap(0)
                 .children(|ui| {
@@ -1697,6 +2075,9 @@ impl App for Launcher {
                     });
                     scan_library |= out.refresh;
                     close_library |= out.close;
+                    scan_library |= self
+                        .catalog
+                        .show_source_panel(ui, shelf, locked || !was_open);
                     if !out.add.is_empty() {
                         action = Some(Change::Import(out.add));
                     }
@@ -1726,8 +2107,56 @@ impl App for Launcher {
             self.drawer.reset();
             ui.request_repaint();
         }
+        let (picked, transfer) = self.side_panel.paint(
+            ui,
+            &self.drawer_entries,
+            &mut self.icons,
+            busy,
+            !locked && !self.drag_cancelled && !self.search.active() && !self.recording_hotkey,
+            release
+                .map(side_panel::DragFrame::Release)
+                .or_else(|| self.panel_drag.as_ref().map(side_panel::DragFrame::Hover)),
+        );
+        if let Some(transfer) = transfer {
+            action = Some(Change::Transfer(transfer));
+            launch = None;
+            self.preview = None;
+        } else if let Some(picked) = picked {
+            match picked {
+                side_panel::Pick::App(path) => launch = Some(path),
+                side_panel::Pick::Folder { edge, index, entry } => {
+                    self.folder = Some(folder_view::View::new(Panel::Drawer(edge), index, &entry));
+                    self.focus_search = false;
+                    self.catalog.close();
+                    self.side_panel.close();
+                    self.error = None;
+                    ui.request_repaint();
+                }
+            }
+        }
+        if let Some(source) = &self.panel_drag {
+            let entry = match source.panel {
+                Panel::Main if over_side && !hot => self.entries.get(source.drag.index),
+                Panel::Main => None,
+                Panel::Drawer(edge) => self.drawer_entries[edge.index()].get(source.drag.index),
+            };
+            if let Some(entry) = entry {
+                floating(ui, entry, &self.icons, None);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result("add-file")
+            && let Some(path) = paths.first()
+        {
+            action = Some(Change::Add(path.clone()));
+        }
+        if let Some(hwnd) = workspace::main_window() {
+            workspace::raise_file_dialog_owner(hwnd);
+        }
         if scan_library {
             self.scan_library(ui.waker());
+        }
+        if scan_library && self.catalog.loaded {
+            self.catalog.icons = icons::Icons::default();
         }
         if close_library {
             self.drawer.reset();
@@ -1736,6 +2165,285 @@ impl App for Launcher {
             self.focus_search = true;
             ui.request_repaint();
         }
+        if self.settings_open {
+            let mut close = false;
+            ui.overlay(cpui::Place::At(0., 0.))
+                .w(width)
+                .h(height)
+                .bg(cpui::Color::hex(0x101827).alpha(0.18))
+                .children(|ui| {
+                    let panel_w = 760_f32.min(width - 32.).max(560.);
+                    let panel_h = 500_f32.min(height - 32.).max(380.);
+                    ui.overlay(cpui::Place::At(
+                        ((width - panel_w) / 2.).max(16.),
+                        ((height - panel_h) / 2.).max(16.),
+                    ))
+                    .w(panel_w)
+                    .h(panel_h)
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .children(|ui| {
+                        ui.column().w_fill().p(24).gap(4).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.column().gap(2).children(|ui| {
+                                    ui.heading("设置");
+                                    ui.text("根据你的使用习惯调整启动器").text_sm().muted();
+                                });
+                                ui.spacer();
+                                close = ui.button("关闭").ghost().icon(IconName::Close).clicked();
+                            });
+                        });
+                        ui.separator();
+                        ui.row().fill().gap(20).p(16).children(|ui| {
+                            ui.scroll()
+                                .w(190.)
+                                .h_fill()
+                                .scrollbar(Scrollbar::Auto)
+                                .children(|ui| {
+                                    ui.column()
+                                        .w_fill()
+                                        .p(8)
+                                        .gap(4)
+                                        .bg_muted()
+                                        .rounded_md()
+                                        .children(|ui| {
+
+                                            let accent = ui.theme().accent.alpha(0.18);
+                                            for (page, label, icon) in [
+                                                (SettingsPage::InterfaceStyle, "界面样式", IconName::Palette),
+                                                (SettingsPage::Hotkey, "快捷键", IconName::Keyboard),
+                                                (SettingsPage::Data, "数据", IconName::Database),
+                                            ] {
+                                                if self.settings_page == page {
+                                                    ui.row().w_fill().bg(accent).rounded_md().children(|ui| {
+                                                        ui.sidebar_item(&mut self.settings_page, page, label)
+                                                            .icon(icon);
+                                                    });
+                                                } else {
+                                                    ui.sidebar_item(&mut self.settings_page, page, label)
+                                                        .icon(icon);
+                                                }
+                                            }
+                                            ui.spacer();
+                                        });
+                                });
+                            ui.scroll()
+                                .fill()
+                                .scrollbar(Scrollbar::Auto)
+                                .children(|ui| {
+                                    ui.column()
+                                        .w_fill()
+                                        .p(20)
+                                        .gap(16)
+                                        .bg_surface()
+                                        .rounded_md()
+                                        .children(|ui| {
+                                match self.settings_page {
+                                    SettingsPage::Hotkey => {
+                                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                                            ui.icon(IconName::Keyboard).size(22);
+                                            ui.column().gap(2).children(|ui| {
+                                                ui.heading("快捷键");
+                                                ui.text("使用组合键快速显示或隐藏启动器").text_sm().muted();
+                                            });
+                                        });
+                                        ui.separator();
+                                        ui.row()
+                                            .w_fill()
+                                            .items_center()
+                                            .gap(12)
+                                            .p(10)
+                                            .bg_muted()
+                                            .rounded_md()
+                                            .children(|ui| {
+                                                ui.column().fill().gap(2).children(|ui| {
+                                                    ui.text("显示 / 隐藏").font_semibold();
+                                                    if self.recording_hotkey {
+                                                        ui.text("正在监听键盘，按下任意按键或组合键后点击“保存”")
+                                                            .text_sm()
+                                                            .muted();
+                                                    } else {
+                                                        ui.text("设置一个不会与其他程序冲突的组合键。")
+                                                            .text_sm()
+                                                            .muted();
+                                                    }
+                                                });
+                                                let configured_label = self.hotkey_config.label();
+                                                let shown = if self.recording_hotkey {
+                                                    if self.hotkey_text.is_empty() {
+                                                        "请按下按键".to_owned()
+                                                    } else {
+                                                        self.hotkey_text.clone()
+                                                    }
+                                                } else {
+                                                    configured_label
+                                                };
+                                                ui.row().items_center().gap(8).children(|ui| {
+                                                    ui.row()
+                                                        .items_center()
+                                                        .gap(6)
+                                                        .px(10)
+                                                        .h(34.)
+                                                        .bg_surface()
+                                                        .bordered()
+                                                        .rounded_full()
+                                                        .children(|ui| {
+                                                            ui.kbd(shown);
+                                                        });
+                                                    let button = if self.recording_hotkey {
+                                                        ui.button("保存").small().primary().response()
+                                                    } else {
+                                                        ui.button("更改快捷键").small().outline().response()
+                                                    };
+                                                    if button.clicked() {
+                                                        if self.recording_hotkey {
+                                                            if self.apply_hotkey(ui.waker()) {
+                                                                self.recording_hotkey = false;
+                                                            }
+                                                        } else {
+                                                            self.hotkey = None;
+                                                            self.recording_hotkey = true;
+                                                            self.hotkey_text.clear();
+                                                            self.error = None;
+                                                            ui.request_repaint();
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        if let Some(error) = &self.error {
+                                            let danger = ui.theme().danger;
+                                            ui.text(error).text_color(danger).truncate();
+                                        }
+                                    }
+                                    SettingsPage::InterfaceStyle => {
+                                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                                            ui.icon(IconName::Palette).size(22);
+                                            ui.column().gap(2).children(|ui| {
+                                                ui.heading("界面样式");
+                                                ui.text("调整启动器的排列行为").text_sm().muted();
+                                            });
+                                        });
+                                        ui.separator();
+                                        ui.row()
+                                            .w_fill()
+                                            .items_center()
+                                            .gap(12)
+                                            .p(10)
+                                            .bg_muted()
+                                            .rounded_md()
+                                            .children(|ui| {
+                                                ui.column().fill().gap(2).children(|ui| {
+                                                    ui.text("自动排列").font_semibold();
+                                                    ui.text("关闭后可将图标放入任意空位；打开会立即重新整理图标")
+                                                        .text_sm()
+                                                        .muted();
+                                                });
+                                                ui.spacer();
+                                                let mut on = !self.layout.manual() || self.auto_sort_pending;
+                                                let toggle = ui
+                                                    .switch(&mut on, "")
+                                                    .min_w(44.)
+                                                    .min_h(28.)
+                                                    .aria_label("自动排列")
+                                                    .response();
+                                                if toggle.changed() {
+                                                    if on {
+                                                        self.auto_sort_pending = true;
+                                                        self.auto_sort_confirm = true;
+                                                        ui.open_dialog("auto-sort");
+                                                    } else {
+                                                        self.auto_sort_pending = false;
+                                                        action = Some(Change::Manual(true));
+                                                    }
+                                                    ui.request_repaint();
+                                                }
+                                            });
+                                    }
+                                    SettingsPage::Data => {
+                                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                                            ui.icon(IconName::Database).size(22);
+                                            ui.column().gap(2).children(|ui| {
+                                                ui.heading("数据");
+                                                ui.text("清理启动器中的入口，不会删除磁盘上的程序文件")
+                                                    .text_sm()
+                                                    .muted();
+                                            });
+                                        });
+                                        ui.separator();
+                                        ui.text("清理").font_semibold();
+                                        ui.text("请选择要清理的区域。清理只会移除 WinLaunchR 中保存的入口。")
+                                            .text_sm()
+                                            .muted();
+                                        for (title, description, change) in [
+                                            ("主界面", "移除主界面中的所有应用和文件夹", Change::ClearMain),
+                                            ("左边抽屉", "移除左边抽屉中的所有应用和文件夹", Change::ClearDrawer(drawer::Edge::Left)),
+                                            ("顶部", "移除顶部抽屉中的所有应用和文件夹", Change::ClearDrawer(drawer::Edge::Top)),
+                                            ("右边抽屉", "移除右边抽屉中的所有应用和文件夹", Change::ClearDrawer(drawer::Edge::Right)),
+                                        ] {
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .gap(12)
+                                                .p(10)
+                                                .bg_muted()
+                                                .rounded_md()
+                                                .children(|ui| {
+                                                    ui.column().fill().gap(2).children(|ui| {
+                                                        ui.text(title).font_semibold();
+                                                        ui.text(description).text_sm().muted();
+                                                    });
+                                                    if ui
+                                                        .button("清理")
+                                                        .small()
+                                                        .ghost()
+                                                        .icon(IconName::Trash)
+                                                        .tooltip("清理")
+                                                        .clicked()
+                                                    {
+                                                        action = Some(change);
+                                                        close = true;
+                                                    }
+                                                });
+                                        }
+                                    }
+                                        }
+                                    });
+                                });
+                        });
+                    });
+                });
+            if self.auto_sort_confirm
+                && ui
+                    .alert_dialog("auto-sort", "打开自动排列？")
+                    .description("这会立即改变这些图标的排序。")
+                    .cancel("取消")
+                    .confirm("立即整理")
+                    .confirmed()
+            {
+                self.auto_sort_confirm = false;
+                self.auto_sort_pending = false;
+                action = Some(Change::Manual(false));
+            } else if self.auto_sort_confirm && ui.dialog_dismissed("auto-sort") {
+                self.auto_sort_confirm = false;
+                self.auto_sort_pending = false;
+                ui.request_repaint();
+            }
+            if close {
+                self.settings_open = false;
+                self.focus_search = true;
+                ui.request_repaint();
+            }
+        }
+        for (message, success, serial) in std::mem::take(&mut self.notice) {
+            let toast = ui.toast(message).key(("notice", serial));
+            if success {
+                toast.success();
+            } else {
+                toast.danger();
+            }
+        }
         if let Some(change) = action {
             self.change(change, ui.waker());
         } else if let Some(path) = launch {
@@ -1743,9 +2451,13 @@ impl App for Launcher {
         }
         self.feedback(ui);
         if dismiss {
+            self.mouse_hook = None;
+            self.side_panel.close();
             self.search.clear();
             self.focus_search = true;
 
+            self.settings_open = false;
+            self.settings_page = SettingsPage::first();
             if self.hotkey.is_some() {
                 ui.hide_window();
             } else {
@@ -1813,7 +2525,7 @@ mod tests {
         );
         assert!(app.error.is_none());
         assert_eq!(app.entries.len(), 1);
-        app.folder = Some(folder_view::View::new(0, &app.entries[0]));
+        app.folder = Some(folder_view::View::new(Panel::Main, 0, &app.entries[0]));
         perform(&mut app, Change::Rename(0, "工具箱".into()));
         let saved = library::load_items(&path)?.unwrap();
         assert_eq!(
@@ -1900,6 +2612,72 @@ mod tests {
         assert_eq!(library::load(&file).unwrap().unwrap(), saved);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn transfer_failed_save_keeps_both_panels_and_disk_unchanged() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "wlr-transfer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let file = root.join("apps.v1");
+        let first = root.join("main.exe");
+        let second = root.join("drawer.exe");
+        std::fs::write(&first, b"fixture")?;
+        let items = vec![Item::App(first.clone())];
+        let layout = placement::Layout(Some(vec![7]));
+        let mut drawers = Drawers::default();
+        let left = drawer::Edge::Left;
+        drawers[left.index()].push(Item::App(second.clone()));
+        library::save_workspace(&file, &items, &layout, &drawers)?;
+        let original = std::fs::read(&file)?;
+        let mut app = Launcher {
+            storage: Some(file.clone()),
+            layout,
+            ..Launcher::default()
+        };
+        app.set_drawers(drawers);
+        app.set_items(items);
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, b"occupied")?;
+        let (tx, rx) = mpsc::channel();
+        app.change(
+            Change::Transfer(Transfer {
+                source: Source {
+                    panel: Panel::Main,
+                    drag: reorder::Drag {
+                        index: 0,
+                        path: first.clone(),
+                        capacity: 1,
+                    },
+                    groupable: true,
+                },
+                target: Panel::Drawer(left),
+                slot: 1,
+                group: false,
+            }),
+            cpui::Waker::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        app.finish_save();
+        assert!(app.error.is_some());
+        assert_eq!(app.entries[0].path, first);
+        assert_eq!(app.layout.0, Some(vec![7]));
+        assert_eq!(app.drawer_entries[left.index()].len(), 1);
+        assert_eq!(app.drawer_entries[left.index()][0].path, second);
+        assert_eq!(std::fs::read(&file)?, original);
+        assert_eq!(std::fs::read(&first)?, b"fixture");
+        std::fs::remove_file(first)?;
+        std::fs::remove_file(tmp)?;
+        std::fs::remove_file(file)?;
+        std::fs::remove_dir(root)
     }
 
     #[test]

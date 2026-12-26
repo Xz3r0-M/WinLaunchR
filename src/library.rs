@@ -1,5 +1,9 @@
 //! Local, versioned list. Paths are UTF-16 code units so even non-Unicode Windows names round-trip.
-use crate::folders::{Item, valid_name};
+use crate::{
+    folders::{Item, valid_name},
+    panel_layout::Drawers,
+    placement::Layout,
+};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -105,12 +109,18 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "应用列表格式有误，未覆盖原文件")
 }
 
-use crate::placement::Layout;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Workspace {
+    pub items: Vec<Item>,
+    pub layout: Layout,
+    pub drawers: Drawers,
+}
+
 #[cfg(test)]
 pub fn load_items(path: &Path) -> io::Result<Option<Vec<Item>>> {
-    Ok(load_layout(path)?.map(|(items, _)| items))
+    Ok(load_workspace(path)?.map(|state| state.items))
 }
-pub fn load_layout(path: &Path) -> io::Result<Option<(Vec<Item>, Layout)>> {
+pub fn load_workspace(path: &Path) -> io::Result<Option<Workspace>> {
     use std::io::Read;
     let file = match File::open(path) {
         Ok(f) => f,
@@ -122,7 +132,7 @@ pub fn load_layout(path: &Path) -> io::Result<Option<(Vec<Item>, Layout)>> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
     }
-    unpack(&bytes).map(Some)
+    unpack_workspace(&bytes).map(Some)
 }
 
 // WLR1: path records. WLR2: tagged app (0 + path) or folder (1 + name + u32 count
@@ -280,12 +290,90 @@ fn pack(items: &[Item], layout: &Layout) -> io::Result<Vec<u8>> {
     data.extend(body);
     Ok(data)
 }
+fn read_chunk<'a>(rest: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let len = u32::from_le_bytes(take(rest, 4)?.try_into().map_err(|_| invalid())?) as usize;
+    take(rest, len)
+}
+
+// WLR4 stores the main layout and each drawer in one atomic snapshot. The
+// fixed drawer order is left, right, top; the main chunk uses the prior codec.
+fn unpack_workspace(bytes: &[u8]) -> io::Result<Workspace> {
+    let Some(mut rest) = bytes.strip_prefix(b"WLR4") else {
+        let (items, layout) = unpack(bytes)?;
+        return Ok(Workspace {
+            items,
+            layout,
+            drawers: Drawers::default(),
+        });
+    };
+    let (items, layout) = unpack(read_chunk(&mut rest)?)?;
+    let mut drawers = Drawers::default();
+    for list in &mut drawers {
+        *list = decode(read_chunk(&mut rest)?)?;
+    }
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    check_drawer_paths(&items, &drawers)?;
+    Ok(Workspace {
+        items,
+        layout,
+        drawers,
+    })
+}
+
+fn check_drawer_paths(items: &[Item], drawers: &Drawers) -> io::Result<()> {
+    if drawers.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+    // As elsewhere in the launcher, compare Windows paths case-insensitively
+    // for ASCII without losing non-Unicode path units.
+    let mut seen: std::collections::HashSet<_> = items
+        .iter()
+        .flat_map(Item::paths)
+        .map(|p| p.as_os_str().to_ascii_lowercase())
+        .collect();
+    for path in drawers.iter().flatten().flat_map(Item::paths) {
+        if !storable(path) || !seen.insert(path.as_os_str().to_ascii_lowercase()) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn pack_workspace(items: &[Item], layout: &Layout, drawers: &Drawers) -> io::Result<Vec<u8>> {
+    let main = pack(items, layout)?;
+    if drawers.iter().all(Vec::is_empty) {
+        return Ok(main);
+    }
+    check_drawer_paths(items, drawers)?;
+    let mut result = b"WLR4".to_vec();
+    let mut append = |bytes: &[u8]| -> io::Result<()> {
+        if result.len() + 4 + bytes.len() > MAX_BYTES as usize {
+            return Err(invalid());
+        }
+        result.extend((bytes.len() as u32).to_le_bytes());
+        result.extend(bytes);
+        Ok(())
+    };
+    append(&main)?;
+    for list in drawers {
+        append(&encode(list)?)?;
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 pub fn save_items(path: &Path, items: &[Item]) -> io::Result<()> {
-    save_layout(path, items, &Layout::default())
+    save_workspace(path, items, &Layout::default(), &Drawers::default())
 }
-pub fn save_layout(path: &Path, items: &[Item], layout: &Layout) -> io::Result<()> {
-    let data = pack(items, layout)?;
+pub fn save_workspace(
+    path: &Path,
+    items: &[Item],
+    layout: &Layout,
+    drawers: &Drawers,
+) -> io::Result<()> {
+    let data = pack_workspace(items, layout, drawers)?;
     fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::options().write(true).create_new(true).open(&tmp)?;
@@ -339,6 +427,49 @@ mod tests {
         assert!(unpack(&data).is_err());
         assert!(unpack(b"WLR3\xff\xff\xff\xff").is_err());
     }
+    #[test]
+    fn workspace_codec_preserves_legacy_grid_and_drawer_order() -> io::Result<()> {
+        let items = vec![Item::Folder {
+            name: "工具".into(),
+            members: vec![r"C:\a.exe".into(), r"C:\b.lnk".into()],
+        }];
+        let layout = Layout(Some(vec![7]));
+        let old = pack(&items, &layout)?;
+        let legacy = unpack_workspace(&old)?;
+        assert_eq!(legacy.items, items);
+        assert_eq!(legacy.layout, layout);
+        assert_eq!(legacy.drawers, Drawers::default());
+        assert_eq!(pack_workspace(&items, &layout, &legacy.drawers)?, old);
+
+        let mut drawers = [
+            vec![
+                Item::App(r"C:\二.exe".into()),
+                Item::App(r"C:\一.exe".into()),
+            ],
+            vec![Item::Folder {
+                name: "右侧工具".into(),
+                members: vec![r"C:\right.lnk".into(), r"C:\right2.exe".into()],
+            }],
+            vec![Item::App(r"C:\top.exe".into())],
+        ];
+        let bytes = pack_workspace(&items, &layout, &drawers)?;
+        assert!(bytes.starts_with(b"WLR4"));
+        assert_eq!(
+            unpack_workspace(&bytes)?,
+            Workspace {
+                items: items.clone(),
+                layout: layout.clone(),
+                drawers: drawers.clone()
+            }
+        );
+        for cut in 4..bytes.len() {
+            assert!(unpack_workspace(&bytes[..cut]).is_err());
+        }
+        drawers[1].push(Item::App(r"C:\A.EXE".into()));
+        assert!(pack_workspace(&items, &layout, &drawers).is_err());
+        Ok(())
+    }
+
     #[test]
     fn folder_codec_rejects_malformed_records_and_keeps_flat_compatibility() {
         let exe = PathBuf::from(r"C:\工具\editor.exe");

@@ -1,6 +1,11 @@
 //! Non-modal Start Menu shelf. Selection is keyed by link, never by filtered row.
-use crate::{Entry, discovery::Shortcut, icons::Icons, tile_caption};
-use cpui::{IconName, Ui};
+use crate::{
+    Entry,
+    discovery::{self, Shortcut},
+    icons::Icons,
+    tile_caption,
+};
+use cpui::{IconName, Side, Ui};
 use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +32,9 @@ pub struct Catalog {
     filter: Filter,
     by_date: bool,
     descending: bool,
+    source_paths: Vec<(String, PathBuf)>,
+    source_enabled: Vec<bool>,
+    source_panel_open: bool,
     dirty: bool,
     visible: Vec<usize>,
 }
@@ -37,14 +45,60 @@ pub struct Action {
     pub add: Vec<PathBuf>,
 }
 
+fn toolbar_group(ui: &mut Ui<'_>, buttons: impl FnOnce(&mut Ui<'_>)) {
+    ui.row()
+        .items_center()
+        .gap(4)
+        .p(3)
+        .bg_surface()
+        .bordered()
+        .rounded_md()
+        .children(buttons);
+}
+
 impl Catalog {
     pub fn replace(&mut self, items: Vec<Shortcut>, entries: &[Entry]) {
         self.folded = items.iter().map(|s| s.name.to_lowercase()).collect();
         self.items = items;
+        let previous = self
+            .source_paths
+            .iter()
+            .zip(&self.source_enabled)
+            .map(|((_, path), enabled)| (path.clone(), *enabled))
+            .collect::<Vec<_>>();
+        self.source_paths = discovery::source_paths();
+        self.source_enabled = self
+            .source_paths
+            .iter()
+            .map(|(_, path)| {
+                previous
+                    .iter()
+                    .find(|(old_path, _)| old_path == path)
+                    .is_none_or(|(_, enabled)| *enabled)
+            })
+            .collect();
         self.loaded = true;
         self.icons = Icons::default();
         self.sync(entries);
     }
+    pub fn scan_roots(&self) -> Vec<PathBuf> {
+        // Before the first scan `replace` has not run yet, so the source list has not been
+        // populated. Returning an empty list here made the initial library scan succeed with no
+        // items; pressing Refresh then performed a second scan after `replace` had initialized the
+        // source presets. Resolve the presets for that first scan as well.
+        let sources = if self.source_paths.is_empty() {
+            discovery::source_paths()
+        } else {
+            self.source_paths.clone()
+        };
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.source_enabled.get(*index).copied().unwrap_or(true))
+            .map(|(_, (_, path))| path.clone())
+            .collect()
+    }
+
     pub fn sync(&mut self, entries: &[Entry]) {
         self.added = entries
             .iter()
@@ -83,9 +137,79 @@ impl Catalog {
         self.open = false;
         self.focus = false;
         self.selected.clear();
+        self.source_panel_open = false;
+    }
+
+    pub fn show_source_panel(&mut self, ui: &mut Ui<'_>, height: f32, locked: bool) -> bool {
+        let mut refresh = false;
+        let (width, _) = ui.window_size();
+        let panel_w = (width * 0.30).clamp(260.0, 360.0).min(width.max(0.0));
+        let travel = ui.animate(
+            "catalog-source-panel",
+            if self.source_panel_open { 1.0 } else { 0.0 },
+        );
+        if travel <= 0.0 {
+            return false;
+        }
+        let x = width - panel_w + (1.0 - travel) * panel_w;
+        let border = ui.theme().border_strong;
+        ui.overlay(cpui::Place::Edge(Side::Bottom))
+            .offset(x, 0.0)
+            .w(panel_w)
+            .h(height)
+            .bg_surface()
+            .border(1, border)
+            .box_shadow(crate::drawer::shadow(1.0, (-1.0, 0.0)))
+            .children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .px(16)
+                    .py(14)
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.heading("图标来源");
+                            ui.spacer();
+                            if ui.button("关闭").small().ghost().clicked() {
+                                self.source_panel_open = false;
+                            }
+                        });
+                        ui.text("选择要扫描的开始菜单路径").muted().text_sm();
+                        ui.scroll()
+                            .w_fill()
+                            .h_fill()
+                            .scrollbar(cpui::Scrollbar::Auto)
+                            .children(|ui| {
+                                for (index, (label, path)) in self.source_paths.iter().enumerate() {
+                                    let mut enabled =
+                                        self.source_enabled.get(index).copied().unwrap_or(true);
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        if ui
+                                            .checkbox(&mut enabled, label)
+                                            .disabled(locked)
+                                            .changed()
+                                        {
+                                            if let Some(value) = self.source_enabled.get_mut(index)
+                                            {
+                                                *value = enabled;
+                                            }
+                                            self.dirty = true;
+                                            refresh = true;
+                                        }
+                                    });
+                                    ui.text(path.display()).muted().text_sm().truncate();
+                                    ui.separator();
+                                }
+                            });
+                    });
+            });
+        refresh
     }
     pub fn escape(&mut self) {
-        if !self.selected.is_empty() {
+        if self.source_panel_open {
+            self.source_panel_open = false;
+        } else if !self.selected.is_empty() {
             self.selected.clear();
         } else if !self.query.is_empty() {
             self.query.clear();
@@ -104,6 +228,17 @@ impl Catalog {
         self.visible.clear();
         self.visible
             .extend(self.items.iter().enumerate().filter_map(|(i, item)| {
+                let source_allowed = self
+                    .source_paths
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, root))| item.path.starts_with(root))
+                    .is_none_or(|(source, _)| {
+                        self.source_enabled.get(source).copied().unwrap_or(true)
+                    });
+                if !source_allowed {
+                    return None;
+                }
                 let added = self.added.contains(&item.path);
                 (self.folded[i].contains(&needle)
                     && match self.filter {
@@ -143,6 +278,10 @@ impl Catalog {
             .collect()
     }
     pub fn show(&mut self, ui: &mut Ui<'_>, height: f32, scanning: bool, locked: bool) -> Action {
+        self.icons.recover_if_disabled();
+        // Consume an icon batch before painting the cards too. This avoids a one-frame stale
+        // library when the worker finishes between the app update and this drawer's first paint.
+        self.icons.finish();
         let mut out = Action::default();
         let (width, _) = ui.window_size();
         let cols = ((width - 60.) / 160.).floor().clamp(1., 10.) as usize;
@@ -167,49 +306,61 @@ impl Catalog {
                         ui.focus(&input);
                     }
                     submit = input.submitted();
-                    let mode = ui
-                        .button(if self.by_date {
-                            "创建时间"
-                        } else {
-                            "按名称"
-                        })
-                        .small()
-                        .response();
-                    ui.tooltip(&mode, "切换名称 / 快捷方式创建时间（非安装时间）");
-                    if mode.clicked() {
-                        self.by_date = !self.by_date;
-                        self.descending = self.by_date;
-                        self.dirty = true;
-                        ui.request_repaint();
-                    }
-                    let direction = match (self.by_date, self.descending) {
-                        (true, true) => "最新优先",
-                        (true, false) => "最早优先",
-                        (false, true) => "降序 ↓",
-                        (false, false) => "升序 ↑",
-                    };
-                    if ui.button(direction).small().clicked() {
-                        self.descending = !self.descending;
-                        self.dirty = true;
-                        ui.request_repaint();
-                    }
-                    for (label, kind) in [
-                        ("全部", Filter::All),
-                        ("未添加", Filter::Available),
-                        ("已添加", Filter::Added),
-                    ] {
-                        let b = ui.button(label).small();
-                        let b = if self.filter == kind {
-                            b.primary()
-                        } else {
-                            b.ghost()
-                        };
-                        if b.clicked() {
-                            self.filter = kind;
-                            self.dirty = true;
+                    toolbar_group(ui, |ui| {
+                        for (label, by_date) in [("名称", false), ("时间", true)] {
+                            let active = self.by_date == by_date;
+                            let button = ui
+                                .button(label)
+                                .small()
+                                .when(active, |b| b.primary())
+                                .response();
+                            if by_date {
+                                ui.tooltip(&button, "按快捷方式创建时间排序（非安装时间）");
+                            }
+                            if button.clicked() && !active {
+                                self.by_date = by_date;
+                                self.descending = by_date;
+                                self.dirty = true;
+                                ui.request_repaint();
+                            }
                         }
+                        let direction = match (self.by_date, self.descending) {
+                            (true, true) => "最新优先",
+                            (true, false) => "最早优先",
+                            (false, true) => "降序 ↓",
+                            (false, false) => "升序 ↑",
+                        };
+                        if ui.button(direction).small().clicked() {
+                            self.descending = !self.descending;
+                            self.dirty = true;
+                            ui.request_repaint();
+                        }
+                    });
+                    toolbar_group(ui, |ui| {
+                        for (label, kind) in [
+                            ("全部", Filter::All),
+                            ("未添加", Filter::Available),
+                            ("已添加", Filter::Added),
+                        ] {
+                            let active = self.filter == kind;
+                            if ui
+                                .button(label)
+                                .small()
+                                .when(active, |b| b.primary())
+                                .clicked()
+                                && !active
+                            {
+                                self.filter = kind;
+                                self.dirty = true;
+                                ui.request_repaint();
+                            }
+                        }
+                    });
+                    if ui.button("图标来源").small().clicked() {
+                        self.source_panel_open = !self.source_panel_open;
+                        ui.request_repaint();
                     }
-                    out.refresh = ui
+                    out.refresh |= ui
                         .button("刷新")
                         .small()
                         .disabled(scanning || locked)
@@ -254,26 +405,50 @@ impl Catalog {
                                             .gap(3)
                                             .disabled(locked || added)
                                             .children_with_response(|ui| {
-                                                if let Some(bitmap) = self.icons.get(&item.path) {
+                                                if added {
+                                                    ui.stack().size(40, 40).children(|ui| {
+                                                        ui.column()
+                                                            .size(32, 32)
+                                                            .opacity(0.5)
+                                                            .children(|ui| {
+                                                                if let Some(bitmap) =
+                                                                    self.icons.get(&item.path)
+                                                                {
+                                                                    ui.image(bitmap).size(32, 32);
+                                                                } else {
+                                                                    ui.icon(IconName::File)
+                                                                        .size(28);
+                                                                }
+                                                            });
+                                                        ui.column()
+                                                            .size(16, 16)
+                                                            .center()
+                                                            .bg(cpui::Color::hex(0xffffff))
+                                                            .rounded_full()
+                                                            .self_start()
+                                                            .justify_self_end()
+                                                            .offset(4, -4)
+                                                            .children(|ui| {
+                                                                ui.icon(IconName::Check)
+                                                                    .size(12)
+                                                                    .text_color(cpui::Color::hex(
+                                                                        0x16a34a,
+                                                                    ));
+                                                            });
+                                                    });
+                                                } else if let Some(bitmap) =
+                                                    self.icons.get(&item.path)
+                                                {
                                                     ui.image(bitmap).size(32, 32);
                                                 } else {
                                                     ui.icon(IconName::File).size(28);
                                                 }
-                                                let marker = if added {
-                                                    "已添加 · "
-                                                } else if checked {
-                                                    "✓ "
-                                                } else {
-                                                    ""
-                                                };
-                                                crate::caption(
+                                                crate::caption_with_opacity(
                                                     ui,
                                                     &item.name,
-                                                    &format!(
-                                                        "{marker}{}",
-                                                        tile_caption(&item.name)
-                                                    ),
+                                                    &tile_caption(&item.name),
                                                     checked,
+                                                    if added { 0.5 } else { 1.0 },
                                                 )
                                             });
                                         if !ui.is_dragging() {
@@ -337,6 +512,9 @@ impl Catalog {
                         .map(|&i| self.items[i].path.as_path()),
                     ui.waker(),
                 );
+                if self.icons.pending() {
+                    ui.request_repaint_after(std::time::Duration::from_millis(40));
+                }
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     if scanning {
                         ui.text("正在扫描…").muted();

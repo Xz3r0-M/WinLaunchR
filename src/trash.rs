@@ -1,5 +1,11 @@
 //! Small, paint-only launcher removal target. Coordinates never depend on animation.
-use crate::{Entry, icons::Icons, reorder::Drag};
+use crate::{
+    Entry,
+    drawer::Edge,
+    icons::Icons,
+    panel_layout::{Panel, Source as PanelSource},
+    reorder::Drag,
+};
 use cpui::{Color, Font, IconName, Place, Rect, Ui};
 use std::time::{Duration, Instant};
 
@@ -20,9 +26,14 @@ enum Phase {
     Exit,
     Accept,
 }
-struct Source {
-    drag: Drag,
-    parent: Option<usize>,
+enum Source {
+    Main { drag: Drag, parent: Option<usize> },
+    Drawer { edge: Edge, source: PanelSource },
+}
+
+pub enum Removal {
+    Main { index: usize, parent: Option<usize> },
+    Drawer { edge: Edge, index: usize },
 }
 #[derive(Default)]
 pub struct Bin {
@@ -46,22 +57,60 @@ impl Bin {
     }
     // A release must immediately follow a real internal pickup. There is no
     // fallback based merely on pointer position, a click or a catalog drag.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         ui: &Ui<'_>,
         scope: Option<usize>,
         entries: &[Entry],
+        drawer_entries: &[Vec<Entry>; Edge::ALL.len()],
         capacity: usize,
         allowed: bool,
+        drawer_fallback: Option<&PanelSource>,
         icons: &Icons,
-    ) -> Option<usize> {
-        let valid =
+    ) -> Option<Removal> {
+        let valid_main =
             |drag: &Drag| drag.valid(capacity, entries.get(drag.index).map(|e| e.path.as_path()));
+        let valid_drawer = |source: &PanelSource| {
+            let Panel::Drawer(edge) = source.panel else {
+                return false;
+            };
+            drawer_entries[edge.index()]
+                .get(source.drag.index)
+                .is_some_and(|entry| entry.path == source.drag.path)
+        };
         let over = hit(ui.window_size(), ui.pointer());
         let allowed = allowed && !ui.drag_outside_window() && ui.pointer().is_some();
-        if allowed && let Some(drag) = ui.drag_payload::<Drag>().filter(|d| valid(d)) {
+        let active = if allowed && !(ui.input().released && !ui.is_dragging()) {
+            ui.drag_payload::<Drag>()
+                .filter(|drag| valid_main(drag))
+                .map(|drag| Source::Main {
+                    drag: drag.clone(),
+                    parent: scope,
+                })
+                .or_else(|| {
+                    ui.drag_payload::<PanelSource>()
+                        .or(drawer_fallback)
+                        .filter(|source| valid_drawer(source))
+                        .and_then(|source| match source.panel {
+                            Panel::Drawer(edge) => Some(Source::Drawer {
+                                edge,
+                                source: source.clone(),
+                            }),
+                            Panel::Main => None,
+                        })
+                })
+        } else {
+            None
+        };
+        if let Some(source) = active {
             if self.source.is_none() {
-                let e = &entries[drag.index];
+                let e = match &source {
+                    Source::Main { drag, .. } => &entries[drag.index],
+                    Source::Drawer { edge, source } => {
+                        &drawer_entries[edge.index()][source.drag.index]
+                    }
+                };
                 self.count = e.members.len();
                 self.picture = if self.count == 0 {
                     icons.get(&e.path).cloned()
@@ -73,10 +122,7 @@ impl Bin {
                 } else {
                     IconName::Folder
                 });
-                self.source = Some(Source {
-                    drag: drag.clone(),
-                    parent: scope,
-                });
+                self.source = Some(source);
                 self.enter(Phase::Show);
             }
             if over != self.hot() {
@@ -84,14 +130,22 @@ impl Bin {
             }
         } else if let Some(src) = self.source.take() {
             self.enter(Phase::Exit);
-            if allowed
-                && over
-                && ui.input().released
-                && !ui.is_dragging()
-                && src.parent == scope
-                && valid(&src.drag)
-            {
-                return Some(src.drag.index);
+            if allowed && over && ui.input().released && !ui.is_dragging() {
+                match src {
+                    Source::Main { drag, parent } if parent == scope && valid_main(&drag) => {
+                        return Some(Removal::Main {
+                            index: drag.index,
+                            parent,
+                        });
+                    }
+                    Source::Drawer { edge, source } if valid_drawer(&source) => {
+                        return Some(Removal::Drawer {
+                            edge,
+                            index: source.drag.index,
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
         None

@@ -52,17 +52,25 @@ pub enum Edit {
     Add(PathBuf),
     Import(Vec<PathBuf>),
     ImportAt(Vec<PathBuf>, usize),
+    Transfer(crate::panel_layout::Transfer),
     Remove(usize),
     RemoveMember(usize, usize),
     Restore,
     Move(reorder::Drag, usize),
     Manual(bool),
+    ClearMain,
+    ClearDrawer(crate::drawer::Edge),
     Place(reorder::Drag, usize),
     Group(reorder::Drag, usize),
     Rename(usize, String),
     Extract(usize, usize),
     SortInside(usize, reorder::Drag, usize),
     Dissolve(usize),
+    RenameDrawer(crate::drawer::Edge, usize, String),
+    ExtractDrawer(crate::drawer::Edge, usize, usize),
+    SortDrawerInside(crate::drawer::Edge, usize, reorder::Drag, usize),
+    DissolveDrawer(crate::drawer::Edge, usize),
+    RemoveDrawer(crate::drawer::Edge, usize),
 }
 
 fn stale() -> io::Error {
@@ -89,7 +97,19 @@ pub fn apply(items: &mut Vec<Item>, change: Edit) -> io::Result<Option<usize>> {
             items.extend(all.into_iter().skip(first).map(Item::App));
             Some(items.len() - 1)
         }
-        Edit::Manual(_) | Edit::Place(..) | Edit::ImportAt(..) => return Err(stale()),
+        Edit::Manual(_)
+        | Edit::Place(..)
+        | Edit::ImportAt(..)
+        | Edit::Transfer(_)
+        | Edit::RenameDrawer(..)
+        | Edit::ExtractDrawer(..)
+        | Edit::SortDrawerInside(..)
+        | Edit::DissolveDrawer(..)
+        | Edit::RemoveDrawer(..)
+        | Edit::ClearMain
+        | Edit::ClearDrawer(..) => {
+            return Err(stale());
+        }
         Edit::Remove(idx) => {
             if idx >= items.len() {
                 return Err(stale());
